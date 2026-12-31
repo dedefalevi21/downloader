@@ -1,242 +1,274 @@
+import ipaddress
 import os
 import re
 import secrets
-import shutil
+import socket
 import time
+from urllib.parse import urlsplit
 
-from flask import Flask, request, jsonify, send_file, send_from_directory, abort
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-app = Flask(__name__, static_folder='assets')
+app = Flask(__name__, static_folder="assets")
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+app.config["JSON_SORT_KEYS"] = False
 
 try:
     import yt_dlp
     YTDLP_OK = True
 except ImportError:
+    yt_dlp = None
     YTDLP_OK = False
 
-URL_RE = re.compile(r'^https?://[^\s/$.?#].[^\s]*$', re.IGNORECASE)
+TASK_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+TEMP_SUFFIXES = (".part", ".ytdl", ".temp")
 
 
-def valid_url(url):
-    return bool(url) and bool(URL_RE.match(url)) and len(url) < 2048
+def valid_url(value):
+    """Accept public HTTP(S) URLs only; reject local/private literal IPs."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return False
+    try:
+        parsed = urlsplit(value.strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return False
+        if parsed.username or parsed.password:
+            return False
+        host = parsed.hostname.rstrip(".").lower()
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+            return False
+        try:
+            address = ipaddress.ip_address(host)
+            if not address.is_global:
+                return False
+        except ValueError:
+            # A hostname is allowed; local-only names are not.
+            if "." not in host:
+                return False
+        return True
+    except (ValueError, UnicodeError):
+        return False
 
 
 def detect_site(url):
-    """Deteksi tipe situs dari URL untuk menyesuaikan opsi pengunduhan"""
-    if 'instagram.com' in url or 'instagr.am' in url:
-        return 'instagram'
-    elif 'tiktok.com' in url:
-        return 'tiktok'
-    elif 't.me' in url or 'telegram.me' in url:
-        return 'telegram'
-    elif 'facebook.com' in url or 'fb.watch' in url:
-        return 'facebook'
-    elif 'twitter.com' in url or 'x.com' in url:
-        return 'twitter'
-    elif 'youtube.com' in url or 'youtu.be' in url:
-        return 'youtube'
-    return 'unknown'
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "instagram.com" or host.endswith(".instagram.com") or host == "instagr.am":
+        return "instagram"
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return "tiktok"
+    if host in ("t.me", "telegram.me") or host.endswith(".telegram.me"):
+        return "telegram"
+    if host in ("facebook.com", "fb.watch") or host.endswith(".facebook.com"):
+        return "facebook"
+    if host in ("twitter.com", "x.com") or host.endswith((".twitter.com", ".x.com")):
+        return "twitter"
+    if host in ("youtube.com", "youtu.be", "youtube-nocookie.com") or host.endswith((".youtube.com", ".youtube-nocookie.com")):
+        return "youtube"
+    return "unknown"
 
 
-def detect_url_from_body(url):
-    """Deteksi situs dari URL ketika source tidak dikirim (untuk download endpoint)"""
-    if 'instagram.com' in url or 'instagr.am' in url:
-        return 'instagram'
-    elif 'tiktok.com' in url:
-        return 'tiktok'
-    elif 't.me' in url or 'telegram.me' in url:
-        return 'telegram'
-    elif 'facebook.com' in url or 'fb.watch' in url:
-        return 'facebook'
-    elif 'twitter.com' in url or 'x.com' in url:
-        return 'twitter'
-    elif 'youtube.com' in url or 'youtu.be' in url:
-        return 'youtube'
-    return 'unknown'
+def error_response(message, status=400):
+    return jsonify({"error": str(message)[:500]}), status
 
 
-# ------------------------- static frontend -------------------------
+def get_task_files(task_id):
+    return [
+        name for name in os.listdir(DOWNLOAD_DIR)
+        if name.startswith(task_id)
+        and not name.lower().endswith(TEMP_SUFFIXES)
+        and os.path.isfile(os.path.join(DOWNLOAD_DIR, name))
+    ]
 
-@app.route('/')
+
+@app.route("/")
 def index():
-    return send_from_directory(BASE_DIR, 'index.html')
+    return send_from_directory(BASE_DIR, "index.html")
 
 
-@app.route('/assets/<path:subpath>')
+@app.route("/assets/<path:subpath>")
 def assets(subpath):
-    return send_from_directory(os.path.join(BASE_DIR, 'assets'), subpath)
+    return send_from_directory(os.path.join(BASE_DIR, "assets"), subpath)
 
 
-# ------------------------- api -------------------------
-
-@app.route('/api/health')
+@app.route("/api/health")
 def health():
-    return jsonify({'status': 'ok', 'yt_dlp': YTDLP_OK})
+    return jsonify({"status": "ok", "yt_dlp": YTDLP_OK})
 
 
-@app.route('/api/info', methods=['POST'])
+@app.route("/api/info", methods=["POST"])
 def info():
     if not YTDLP_OK:
-        return jsonify({'error': 'yt-dlp belum terinstal di server'}), 500
-
-    url = (request.get_json(silent=True) or {}).get('url', '').strip()
+        return error_response("yt-dlp belum terinstal di server.", 500)
+    body = request.get_json(silent=True) or {}
+    url = body.get("url", "")
     if not valid_url(url):
-        return jsonify({'error': 'URL tidak valid'}), 400
-
-    site = detect_site(url)
-    opts = {'quiet': True, 'no_warnings': True}
-
-    # Set noplaylist berdasarkan tipe situs
-    # Twitter/X dan Facebook kadang punya playlist, YouTube bisa punya playlist
-    if site in ('twitter', 'facebook'):
-        opts['noplaylist'] = True
-    else:
-        opts['noplaylist'] = True  # Default, bisa diubah jika butuh playlist
+        return error_response("URL tidak valid atau mengarah ke alamat lokal/private.")
 
     try:
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20}
         with yt_dlp.YoutubeDL(opts) as ydl:
-            data = ydl.extract_info(url, download=False)
+            data = ydl.extract_info(url.strip(), download=False)
 
         videos, audios = [], []
-        for f in data.get('formats', []):
-            if f.get('ext') in ('mhtml', 'none'):
+        for fmt in data.get("formats") or []:
+            ext = fmt.get("ext")
+            if not ext or ext == "mhtml":
                 continue
+            vcodec = fmt.get("vcodec")
+            acodec = fmt.get("acodec")
             item = {
-                'format_id': f.get('format_id'),
-                'ext': f.get('ext'),
-                'resolution': f.get('format_note') or f.get('resolution') or 'audio',
-                'filesize': f.get('filesize') or f.get('filesize_approx'),
-                'fps': f.get('fps'),
-                'tbr': f.get('tbr'),
-                'vcodec': f.get('vcodec'),
-                'acodec': f.get('acodec'),
+                "format_id": str(fmt.get("format_id") or ""),
+                "ext": ext,
+                "resolution": fmt.get("format_note") or fmt.get("resolution") or "Audio",
+                "filesize": fmt.get("filesize") or fmt.get("filesize_approx"),
+                "fps": fmt.get("fps"),
+                "tbr": fmt.get("tbr"),
+                "has_audio": acodec not in (None, "none"),
             }
-            if f.get('vcodec') not in (None, 'none'):
+            if vcodec not in (None, "none"):
                 videos.append(item)
-            elif f.get('acodec') not in (None, 'none'):
+            elif acodec not in (None, "none"):
                 audios.append(item)
 
-        videos.sort(key=lambda v: (v.get('filesize') or 0), reverse=True)
-
+        # Show a useful spread of qualities, not simply the largest duplicate formats.
+        videos.sort(key=lambda x: (x.get("height") or 0, x.get("filesize") or 0), reverse=True)
+        audios.sort(key=lambda x: x.get("tbr") or 0, reverse=True)
         return jsonify({
-            'title': data.get('title'),
-            'duration': data.get('duration'),
-            'thumbnail': data.get('thumbnail'),
-            'uploader': data.get('uploader'),
-            'videos': videos[:12],
-            'audios': audios[:6],
-            'detected_site': site,
+            "title": data.get("title") or "Video",
+            "duration": data.get("duration"),
+            "thumbnail": data.get("thumbnail"),
+            "uploader": data.get("uploader") or "",
+            "videos": videos[:12],
+            "audios": audios[:6],
+            "detected_site": detect_site(url),
         })
-    except Exception as e:
-        return jsonify({'error': f'Gagal mengambil info video: {e}'}), 500
+    except Exception as exc:
+        app.logger.exception("Metadata extraction failed")
+        return error_response("Gagal mengambil informasi media. Periksa URL atau coba lagi nanti.", 502)
 
 
-@app.route('/api/download', methods=['POST'])
+@app.route("/api/download", methods=["POST"])
 def download():
     if not YTDLP_OK:
-        return jsonify({'error': 'yt-dlp belum terinstal di server'}), 500
+        return error_response("yt-dlp belum terinstal di server.", 500)
 
     body = request.get_json(silent=True) or {}
-    url = body.get('url', '').strip()
-    raw_format_id = (body.get('format_id') or 'best').strip()
-    # Hanya gunakan format_id jika berupa angka (format_id valid dari yt-dlp)
-    # Jika tidak (misalnya "DASH video" dari Facebook/Instagram), gunakan 'best'
-    if raw_format_id and re.fullmatch(r'\d+', raw_format_id):
-        format_id = raw_format_id
-    else:
-        format_id = 'best'
-    kind = body.get('kind', 'video')
-    source = body.get('source', 'auto').strip().lower()  # 'youtube', 'tiktok', 'facebook', 'twitter', 'telegram', 'auto'
-
+    url = body.get("url", "")
+    kind = body.get("kind", "video")
+    raw_format_id = str(body.get("format_id") or "").strip()
     if not valid_url(url):
-        return jsonify({'error': 'URL tidak valid'}), 400
+        return error_response("URL tidak valid atau mengarah ke alamat lokal/private.")
+    if kind not in ("video", "audio"):
+        return error_response("Jenis unduhan tidak valid.")
+    if raw_format_id and (len(raw_format_id) > 80 or not re.fullmatch(r"[A-Za-z0-9_.-]+", raw_format_id)):
+        return error_response("Pilihan format tidak valid.")
 
-    site = detect_url_from_body(url) if source == 'auto' else source
-    # Gunakan user-agent browser agar lebih stabil
+    site = detect_site(url)
+    task_id = secrets.token_hex(8)
+    outtmpl = os.path.join(DOWNLOAD_DIR, task_id + ".%(ext)s")
     opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'noplaylist': True,
-        'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 30,
+        "retries": 3,
+        "fragment_retries": 3,
+        "continuedl": True,
+        "overwrites": False,
+        "outtmpl": outtmpl,
+        "restrictfilenames": True,
+        "windowsfilenames": True,
     }
 
-    task_id = secrets.token_hex(8)
-    outtmpl = os.path.join(DOWNLOAD_DIR, task_id + '.%(ext)s')
+    if kind == "audio":
+        opts["format"] = "bestaudio/best"
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    else:
+        # A selected format may be video-only. Add best audio and merge; if unavailable,
+        # fall back to the best single-file format.
+        if raw_format_id:
+            opts["format"] = f"{raw_format_id}+bestaudio/best"
+        elif site in ("instagram", "tiktok", "facebook", "twitter", "telegram"):
+            opts["format"] = "best[ext=mp4]/best"
+        else:
+            opts["format"] = "bestvideo+bestaudio/best"
+        opts["merge_output_format"] = "mp4"
 
     try:
-        if kind == 'audio':
-            opts['format'] = 'bestaudio/best'
-            opts['postprocessors'] = [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '192',
-            }]
-        else:
-            # Strategi pemilihan format yang lebih kompatibel
-            if site in ('facebook', 'instagram', 'twitter', 'x', 'telegram'):
-                # Untuk platform sosial media, biarkan yt-dlp memilih format terbaik yang sudah tergabung
-                opts['format'] = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-            else:
-                # Untuk YouTube dan lainnya, coba gunakan format_id jika ada
-                if format_id and format_id != 'best':
-                    opts['format'] = f'{format_id}+bestaudio/best'
-                else:
-                    opts['format'] = 'bestvideo+bestaudio/best'
-
-            opts['merge_output_format'] = 'mp4'
-            opts['postprocessors'] = [{
-                'key': 'FFmpegVideoConvertor',
-                'preferedformat': 'mp4',
-            }]
-
-        opts['outtmpl'] = outtmpl
-
         with yt_dlp.YoutubeDL(opts) as ydl:
-            meta = ydl.extract_info(url, download=True)
+            meta = ydl.extract_info(url.strip(), download=True)
 
-        produced = [f for f in os.listdir(DOWNLOAD_DIR) if f.startswith(task_id)]
+        produced = get_task_files(task_id)
         if not produced:
-            return jsonify({'error': 'File hasil unduhan tidak ditemukan'}), 500
-
+            app.logger.error("yt-dlp completed but produced no final file for task %s", task_id)
+            return error_response("Proses selesai tetapi file hasil unduhan tidak ditemukan. Coba format lain.", 500)
+        # Prefer the largest completed output; temporary/partial files are excluded above.
+        produced.sort(key=lambda name: os.path.getsize(os.path.join(DOWNLOAD_DIR, name)), reverse=True)
         filename = produced[0]
         path = os.path.join(DOWNLOAD_DIR, filename)
+        size = os.path.getsize(path)
+        if size <= 0:
+            return error_response("File hasil unduhan kosong. Silakan coba lagi.", 500)
+
         return jsonify({
-            'task_id': task_id,
-            'filename': filename,
-            'title': meta.get('title'),
-            'ext': os.path.splitext(filename)[1].lstrip('.'),
-            'size': os.path.getsize(path),
-            'detected_site': site,
+            "task_id": task_id,
+            "filename": filename,
+            "title": meta.get("title") or "download",
+            "ext": os.path.splitext(filename)[1].lstrip("."),
+            "size": size,
+            "detected_site": site,
         })
-    except Exception as e:
-        return jsonify({'error': f'Gagal mengunduh: {e}'}), 500
+    except Exception as exc:
+        app.logger.exception("Download failed for task %s", task_id)
+        # Remove incomplete files from this task only.
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name.startswith(task_id):
+                try:
+                    os.remove(os.path.join(DOWNLOAD_DIR, name))
+                except OSError:
+                    pass
+        message = str(exc).lower()
+        if "ffmpeg" in message:
+            return error_response("FFmpeg belum tersedia atau gagal memproses file. Pastikan FFmpeg terpasang di server.", 500)
+        return error_response("Download gagal. Coba perbarui yt-dlp, pilih kualitas lain, atau coba lagi nanti.", 502)
 
 
-@app.route('/api/file/<task_id>')
+@app.route("/api/file/<task_id>")
 def file(task_id):
-    if not re.fullmatch(r'[0-9a-f]{16}', task_id):
+    if not TASK_ID_RE.fullmatch(task_id):
         abort(400)
-    for name in os.listdir(DOWNLOAD_DIR):
-        if name.startswith(task_id):
-            return send_file(os.path.join(DOWNLOAD_DIR, name), as_attachment=True, download_name=name)
-    abort(404)
+    files = get_task_files(task_id)
+    if not files:
+        abort(404)
+    files.sort(key=lambda name: os.path.getsize(os.path.join(DOWNLOAD_DIR, name)), reverse=True)
+    filename = files[0]
+    return send_file(
+        os.path.join(DOWNLOAD_DIR, filename),
+        as_attachment=True,
+        download_name=filename,
+        conditional=True,
+        max_age=0,
+    )
 
 
 def cleanup_old(minutes=60):
-    now = time.time()
+    cutoff = time.time() - minutes * 60
     for name in os.listdir(DOWNLOAD_DIR):
         path = os.path.join(DOWNLOAD_DIR, name)
         try:
-            if now - os.path.getmtime(path) > minutes * 60:
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
                 os.remove(path)
         except OSError:
-            pass
+            app.logger.warning("Could not clean old download file: %s", name)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     cleanup_old()
-    app.run(host='0.0.0.0', port=8000, debug=False, threaded=True)
+    app.run(host="0.0.0.0", port=8000, debug=False, threaded=True)
